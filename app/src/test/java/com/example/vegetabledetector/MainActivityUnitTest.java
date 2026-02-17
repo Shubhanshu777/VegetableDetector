@@ -1,9 +1,12 @@
 package com.example.vegetabledetector;
 
+import android.graphics.RectF;
+
 import org.junit.Test;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -13,12 +16,13 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * Unit tests for the vegetable detection app logic.
- * These tests verify label parsing, prediction selection, and preprocessing calculations
- * without requiring an Android device.
+ * Covers label parsing, detection result filtering, bounding box handling,
+ * preprocessing calculations, and confidence threshold logic.
  */
 public class MainActivityUnitTest {
 
-    private static final float CONFIDENCE_THRESHOLD = 0.5f;
+    private static final float CONFIDENCE_THRESHOLD = 0.4f;
+    private static final int MAX_DETECTIONS = 10;
 
     private static final List<String> EXPECTED_LABELS = Arrays.asList(
             "Gooseberry", "green chilli", "Tomato", "Onion", "Eggplant"
@@ -48,46 +52,113 @@ public class MainActivityUnitTest {
         }
     }
 
-    // --- Prediction Selection Tests ---
+    // --- Detection Parsing Tests (mirrors analyzeImage logic) ---
 
     @Test
-    public void findBestPrediction_returnsHighestConfidenceIndex() {
-        float[] probabilities = {0.05f, 0.10f, 0.70f, 0.10f, 0.05f};
+    public void parseDetections_filtersLowConfidence() {
+        float[] scores = {0.9f, 0.3f, 0.1f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float[] classIds = {2f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f};
+        int numDetections = 3;
 
-        int bestIndex = findBestIndex(probabilities);
+        List<String> results = filterDetections(scores, classIds, numDetections);
 
-        assertEquals(2, bestIndex);
-        assertEquals("Tomato", EXPECTED_LABELS.get(bestIndex));
+        // Only score 0.9 is above threshold 0.4
+        assertEquals(1, results.size());
+        assertEquals("Tomato", results.get(0));
     }
 
     @Test
-    public void findBestPrediction_handlesFirstIndexBest() {
-        float[] probabilities = {0.90f, 0.02f, 0.03f, 0.03f, 0.02f};
+    public void parseDetections_multipleAboveThreshold() {
+        float[] scores = {0.85f, 0.72f, 0.55f, 0.1f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float[] classIds = {0f, 3f, 4f, 1f, 0f, 0f, 0f, 0f, 0f, 0f};
+        int numDetections = 4;
 
-        int bestIndex = findBestIndex(probabilities);
+        List<String> results = filterDetections(scores, classIds, numDetections);
 
-        assertEquals(0, bestIndex);
-        assertEquals("Gooseberry", EXPECTED_LABELS.get(bestIndex));
+        assertEquals(3, results.size());
+        assertEquals("Gooseberry", results.get(0));
+        assertEquals("Onion", results.get(1));
+        assertEquals("Eggplant", results.get(2));
     }
 
     @Test
-    public void findBestPrediction_handlesLastIndexBest() {
-        float[] probabilities = {0.01f, 0.02f, 0.02f, 0.05f, 0.90f};
+    public void parseDetections_noneAboveThreshold() {
+        float[] scores = {0.2f, 0.1f, 0.05f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float[] classIds = {0f, 1f, 2f, 0f, 0f, 0f, 0f, 0f, 0f, 0f};
+        int numDetections = 3;
 
-        int bestIndex = findBestIndex(probabilities);
+        List<String> results = filterDetections(scores, classIds, numDetections);
 
-        assertEquals(4, bestIndex);
-        assertEquals("Eggplant", EXPECTED_LABELS.get(bestIndex));
+        assertEquals(0, results.size());
     }
 
     @Test
-    public void findBestPrediction_handlesEqualProbabilities() {
-        float[] probabilities = {0.20f, 0.20f, 0.20f, 0.20f, 0.20f};
+    public void parseDetections_classIdMapsCorrectly() {
+        float[] scores = {0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float[] classIds = {0f, 1f, 2f, 3f, 4f, 0f, 0f, 0f, 0f, 0f};
+        int numDetections = 5;
 
-        int bestIndex = findBestIndex(probabilities);
+        List<String> results = filterDetections(scores, classIds, numDetections);
 
-        // When equal, first occurrence wins
-        assertEquals(0, bestIndex);
+        assertEquals(5, results.size());
+        assertEquals("Gooseberry", results.get(0));
+        assertEquals("green chilli", results.get(1));
+        assertEquals("Tomato", results.get(2));
+        assertEquals("Onion", results.get(3));
+        assertEquals("Eggplant", results.get(4));
+    }
+
+    @Test
+    public void parseDetections_clampsToMaxDetections() {
+        // numDetections reported as 15, but MAX_DETECTIONS is 10
+        int numDetections = 15;
+        int clamped = Math.min(numDetections, MAX_DETECTIONS);
+        assertEquals(10, clamped);
+    }
+
+    @Test
+    public void parseDetections_unknownClassIdHandled() {
+        float[] scores = {0.9f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float[] classIds = {7f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f};
+        int numDetections = 1;
+
+        List<String> results = filterDetections(scores, classIds, numDetections);
+
+        assertEquals(1, results.size());
+        assertTrue(results.get(0).startsWith("Unknown"));
+    }
+
+    // --- Bounding Box Tests ---
+
+    @Test
+    public void boundingBox_clampedToValidRange() {
+        // Raw model output can be slightly out of [0,1]
+        float yMin = Math.max(0f, -0.03f);
+        float xMin = Math.max(0f, 0.2f);
+        float yMax = Math.min(1f, 1.05f);
+        float xMax = Math.min(1f, 0.9f);
+
+        assertEquals(0f, yMin, 0.001f);
+        assertEquals(0.2f, xMin, 0.001f);
+        assertEquals(1f, yMax, 0.001f);
+        assertEquals(0.9f, xMax, 0.001f);
+    }
+
+    @Test
+    public void boundingBox_scalesToViewDimensions() {
+        // Normalised box: left=0.1, top=0.2, right=0.8, bottom=0.9
+        float viewWidth = 1080f;
+        float viewHeight = 1920f;
+
+        float scaledLeft = 0.1f * viewWidth;
+        float scaledTop = 0.2f * viewHeight;
+        float scaledRight = 0.8f * viewWidth;
+        float scaledBottom = 0.9f * viewHeight;
+
+        assertEquals(108f, scaledLeft, 0.1f);
+        assertEquals(384f, scaledTop, 0.1f);
+        assertEquals(864f, scaledRight, 0.1f);
+        assertEquals(1728f, scaledBottom, 0.1f);
     }
 
     // --- Confidence Threshold Tests ---
@@ -106,7 +177,7 @@ public class MainActivityUnitTest {
 
     @Test
     public void confidenceAtExactThreshold_isDetected() {
-        float confidence = 0.50f;
+        float confidence = 0.4f;
         assertTrue(confidence >= CONFIDENCE_THRESHOLD);
     }
 
@@ -151,12 +222,12 @@ public class MainActivityUnitTest {
         assertEquals(255, blue);
     }
 
-    // --- ByteBuffer Tests ---
+    // --- ByteBuffer Tests (model input is 320x320) ---
 
     @Test
-    public void byteBuffer_hasCorrectCapacityForFloatModel() {
-        int height = 224;
-        int width = 224;
+    public void byteBuffer_hasCorrectCapacityForModel() {
+        int height = 320;
+        int width = 320;
         int channels = 3;
         int bytesPerChannel = 4; // float32
 
@@ -165,22 +236,7 @@ public class MainActivityUnitTest {
         buffer.order(ByteOrder.nativeOrder());
 
         assertEquals(expectedCapacity, buffer.capacity());
-        assertEquals(1 * 224 * 224 * 3 * 4, buffer.capacity());
-    }
-
-    @Test
-    public void byteBuffer_hasCorrectCapacityForQuantizedModel() {
-        int height = 224;
-        int width = 224;
-        int channels = 3;
-        int bytesPerChannel = 1; // uint8
-
-        int expectedCapacity = 1 * height * width * channels * bytesPerChannel;
-        ByteBuffer buffer = ByteBuffer.allocateDirect(expectedCapacity);
-        buffer.order(ByteOrder.nativeOrder());
-
-        assertEquals(expectedCapacity, buffer.capacity());
-        assertEquals(1 * 224 * 224 * 3 * 1, buffer.capacity());
+        assertEquals(1 * 320 * 320 * 3 * 4, buffer.capacity());
     }
 
     // --- Label Parsing Tests ---
@@ -203,17 +259,22 @@ public class MainActivityUnitTest {
         assertTrue(rawLine.trim().isEmpty());
     }
 
-    // --- Helper method that mirrors the app's prediction logic ---
+    // --- Helper: mirrors the detection parsing in analyzeImage ---
 
-    private int findBestIndex(float[] probabilities) {
-        int bestIndex = 0;
-        float bestConfidence = probabilities[0];
-        for (int i = 1; i < probabilities.length; i++) {
-            if (probabilities[i] > bestConfidence) {
-                bestConfidence = probabilities[i];
-                bestIndex = i;
+    private List<String> filterDetections(float[] scores, float[] classIds, int numDetections) {
+        int clamped = Math.min(numDetections, MAX_DETECTIONS);
+        List<String> results = new ArrayList<>();
+
+        for (int i = 0; i < clamped; i++) {
+            if (scores[i] < CONFIDENCE_THRESHOLD) {
+                continue;
             }
+            int classId = (int) classIds[i];
+            String label = (classId >= 0 && classId < EXPECTED_LABELS.size())
+                    ? EXPECTED_LABELS.get(classId)
+                    : "Unknown (" + classId + ")";
+            results.add(label);
         }
-        return bestIndex;
+        return results;
     }
 }

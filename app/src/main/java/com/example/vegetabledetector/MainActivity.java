@@ -5,6 +5,7 @@ import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import android.graphics.Bitmap;
 import android.graphics.Matrix;
+import android.graphics.RectF;
 import android.os.Bundle;
 import android.util.Log;
 import android.widget.TextView;
@@ -36,29 +37,40 @@ import java.nio.ByteOrder;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+/**
+ * Main activity that opens the camera, runs a TFLite object detection model
+ * on each frame, and draws bounding boxes with labels for detected vegetables.
+ *
+ * Model outputs 4 tensors:
+ *   [0] scores     [1, 10]     - confidence per detection
+ *   [1] boxes      [1, 10, 4]  - bounding boxes (ymin, xmin, ymax, xmax normalised)
+ *   [2] numDetect  [1]         - number of valid detections
+ *   [3] classIds   [1, 10]     - class index per detection (float, 0-based)
+ */
 public class MainActivity extends AppCompatActivity {
 
     private static final String TAG = "VegetableDetector";
     private static final int CAMERA_PERMISSION_REQUEST_CODE = 100;
     private static final String MODEL_FILENAME = "model.tflite";
     private static final String LABEL_FILENAME = "label.txt";
-    private static final float CONFIDENCE_THRESHOLD = 0.5f;
+    private static final float CONFIDENCE_THRESHOLD = 0.4f;
+    private static final int MAX_DETECTIONS = 10;
 
     private PreviewView previewView;
+    private OverlayView overlayView;
     private TextView resultTextView;
-    private TextView confidenceTextView;
 
     private Interpreter tfliteInterpreter;
     private List<String> labelList;
     private int modelInputWidth;
     private int modelInputHeight;
-    private int modelInputChannels;
-    private boolean isFloatModel;
 
     private ExecutorService analysisExecutor;
 
@@ -68,8 +80,8 @@ public class MainActivity extends AppCompatActivity {
         setContentView(R.layout.activity_main);
 
         previewView = findViewById(R.id.previewView);
+        overlayView = findViewById(R.id.overlayView);
         resultTextView = findViewById(R.id.resultTextView);
-        confidenceTextView = findViewById(R.id.confidenceTextView);
 
         analysisExecutor = Executors.newSingleThreadExecutor();
 
@@ -91,7 +103,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * Load the TFLite model from assets and configure the interpreter.
+     * Load the TFLite model from assets and read input tensor dimensions.
      */
     private void loadModel() throws IOException {
         MappedByteBuffer modelBuffer = loadModelFile();
@@ -101,12 +113,8 @@ public class MainActivity extends AppCompatActivity {
         // Expected shape: [1, height, width, channels]
         modelInputHeight = inputShape[1];
         modelInputWidth = inputShape[2];
-        modelInputChannels = inputShape[3];
 
-        isFloatModel = tfliteInterpreter.getInputTensor(0).dataType().name().equals("FLOAT32");
-
-        Log.i(TAG, "Model loaded. Input shape: [" + inputShape[0] + ", " + modelInputHeight
-                + ", " + modelInputWidth + ", " + modelInputChannels + "] isFloat=" + isFloatModel);
+        Log.i(TAG, "Model loaded. Input: " + modelInputHeight + "x" + modelInputWidth);
     }
 
     /**
@@ -186,11 +194,9 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void bindCameraUseCases(@NonNull ProcessCameraProvider cameraProvider) {
-        // Preview
         Preview preview = new Preview.Builder().build();
         preview.setSurfaceProvider(previewView.getSurfaceProvider());
 
-        // Image analysis for real-time inference
         ImageAnalysis imageAnalysis = new ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
@@ -198,16 +204,15 @@ public class MainActivity extends AppCompatActivity {
 
         imageAnalysis.setAnalyzer(analysisExecutor, this::analyzeImage);
 
-        // Use back camera
         CameraSelector cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA;
 
-        // Unbind previous use-cases and bind new ones
         cameraProvider.unbindAll();
         cameraProvider.bindToLifecycle(this, cameraSelector, preview, imageAnalysis);
     }
 
     /**
-     * Analyse each camera frame: convert to bitmap, preprocess, run inference, display result.
+     * Analyse each camera frame: convert to bitmap, preprocess, run object detection,
+     * and draw bounding boxes on the overlay.
      */
     @OptIn(markerClass = ExperimentalGetImage.class)
     private void analyzeImage(@NonNull ImageProxy imageProxy) {
@@ -217,34 +222,68 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
 
-            // Resize to model input dimensions
             Bitmap resizedBitmap = Bitmap.createScaledBitmap(bitmap, modelInputWidth, modelInputHeight, true);
-
-            // Prepare input buffer
             ByteBuffer inputBuffer = preprocessBitmap(resizedBitmap);
 
-            // Run inference
-            float[][] outputArray = new float[1][labelList.size()];
-            tfliteInterpreter.run(inputBuffer, outputArray);
+            // Prepare output buffers for all 4 output tensors
+            float[][] outputScores = new float[1][MAX_DETECTIONS];       // [1, 10]
+            float[][][] outputBoxes = new float[1][MAX_DETECTIONS][4];   // [1, 10, 4]
+            float[] outputNumDetections = new float[1];                   // [1]
+            float[][] outputClassIds = new float[1][MAX_DETECTIONS];     // [1, 10]
 
-            // Find best prediction
-            float[] probabilities = outputArray[0];
-            int bestIndex = 0;
-            float bestConfidence = probabilities[0];
-            for (int i = 1; i < probabilities.length; i++) {
-                if (probabilities[i] > bestConfidence) {
-                    bestConfidence = probabilities[i];
-                    bestIndex = i;
+            Map<Integer, Object> outputMap = new HashMap<>();
+            outputMap.put(0, outputScores);
+            outputMap.put(1, outputBoxes);
+            outputMap.put(2, outputNumDetections);
+            outputMap.put(3, outputClassIds);
+
+            // Run multi-output inference
+            tfliteInterpreter.runForMultipleInputsOutputs(
+                    new Object[]{inputBuffer}, outputMap);
+
+            // Parse detections above threshold
+            int numDetections = Math.min((int) outputNumDetections[0], MAX_DETECTIONS);
+            List<DetectionResult> detections = new ArrayList<>();
+
+            for (int i = 0; i < numDetections; i++) {
+                float score = outputScores[0][i];
+                if (score < CONFIDENCE_THRESHOLD) {
+                    continue;
                 }
+
+                int classId = (int) outputClassIds[0][i];
+                String label = (classId >= 0 && classId < labelList.size())
+                        ? labelList.get(classId)
+                        : "Unknown (" + classId + ")";
+
+                // Box format: [ymin, xmin, ymax, xmax] normalised to 0-1
+                float yMin = Math.max(0f, outputBoxes[0][i][0]);
+                float xMin = Math.max(0f, outputBoxes[0][i][1]);
+                float yMax = Math.min(1f, outputBoxes[0][i][2]);
+                float xMax = Math.min(1f, outputBoxes[0][i][3]);
+
+                RectF boundingBox = new RectF(xMin, yMin, xMax, yMax);
+                detections.add(new DetectionResult(boundingBox, label, classId, score));
             }
 
-            String predictedLabel = (bestIndex < labelList.size())
-                    ? labelList.get(bestIndex)
-                    : "Unknown";
-            float finalConfidence = bestConfidence;
-
-            // Update UI on main thread
-            runOnUiThread(() -> updateResultUI(predictedLabel, finalConfidence));
+            List<DetectionResult> finalDetections = detections;
+            runOnUiThread(() -> {
+                overlayView.setDetections(finalDetections);
+                if (finalDetections.isEmpty()) {
+                    resultTextView.setText("No vegetables detected");
+                    resultTextView.setTextColor(getColor(android.R.color.holo_red_dark));
+                } else {
+                    StringBuilder summary = new StringBuilder();
+                    for (DetectionResult detection : finalDetections) {
+                        if (summary.length() > 0) {
+                            summary.append(" | ");
+                        }
+                        summary.append(detection.toString());
+                    }
+                    resultTextView.setText(summary.toString());
+                    resultTextView.setTextColor(getColor(android.R.color.holo_green_dark));
+                }
+            });
 
         } catch (Exception e) {
             Log.e(TAG, "Error during image analysis", e);
@@ -254,7 +293,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * Convert an RGBA_8888 ImageProxy to a Bitmap.
+     * Convert an RGBA_8888 ImageProxy to a Bitmap, handling row padding and rotation.
      */
     private Bitmap imageProxyToBitmap(@NonNull ImageProxy imageProxy) {
         ImageProxy.PlaneProxy plane = imageProxy.getPlanes()[0];
@@ -269,12 +308,10 @@ public class MainActivity extends AppCompatActivity {
                 Bitmap.Config.ARGB_8888);
         bitmap.copyPixelsFromBuffer(buffer);
 
-        // Crop to actual image width (remove padding)
         if (bitmap.getWidth() > imageProxy.getWidth()) {
             bitmap = Bitmap.createBitmap(bitmap, 0, 0, imageProxy.getWidth(), imageProxy.getHeight());
         }
 
-        // Handle rotation
         int rotationDegrees = imageProxy.getImageInfo().getRotationDegrees();
         if (rotationDegrees != 0) {
             Matrix matrix = new Matrix();
@@ -286,13 +323,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * Convert a resized bitmap into a ByteBuffer suitable for TFLite input.
-     * Normalises pixel values to [0, 1] for float models.
+     * Convert a resized bitmap into a float32 ByteBuffer normalised to [0, 1].
+     * Pixel order: RGB (no alpha).
      */
     private ByteBuffer preprocessBitmap(@NonNull Bitmap bitmap) {
-        int bytesPerChannel = isFloatModel ? 4 : 1;
         ByteBuffer inputBuffer = ByteBuffer.allocateDirect(
-                1 * modelInputHeight * modelInputWidth * modelInputChannels * bytesPerChannel);
+                1 * modelInputHeight * modelInputWidth * 3 * 4);
         inputBuffer.order(ByteOrder.nativeOrder());
         inputBuffer.rewind();
 
@@ -304,33 +340,12 @@ public class MainActivity extends AppCompatActivity {
             int green = (pixelValue >> 8) & 0xFF;
             int blue = pixelValue & 0xFF;
 
-            if (isFloatModel) {
-                inputBuffer.putFloat(red / 255.0f);
-                inputBuffer.putFloat(green / 255.0f);
-                inputBuffer.putFloat(blue / 255.0f);
-            } else {
-                inputBuffer.put((byte) red);
-                inputBuffer.put((byte) green);
-                inputBuffer.put((byte) blue);
-            }
+            inputBuffer.putFloat(red / 255.0f);
+            inputBuffer.putFloat(green / 255.0f);
+            inputBuffer.putFloat(blue / 255.0f);
         }
 
         return inputBuffer;
-    }
-
-    /**
-     * Update the on-screen labels with the prediction result.
-     */
-    private void updateResultUI(@NonNull String label, float confidence) {
-        if (confidence >= CONFIDENCE_THRESHOLD) {
-            resultTextView.setText(label);
-            confidenceTextView.setText(String.format("Confidence: %.1f%%", confidence * 100));
-            resultTextView.setTextColor(getColor(android.R.color.holo_green_dark));
-        } else {
-            resultTextView.setText("No detection");
-            confidenceTextView.setText(String.format("Confidence: %.1f%%", confidence * 100));
-            resultTextView.setTextColor(getColor(android.R.color.holo_red_dark));
-        }
     }
 
     @Override

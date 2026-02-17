@@ -107,9 +107,25 @@ public class MainActivityInstrumentedTest {
             assertEquals("Batch size should be 1", 1, inputShape[0]);
             assertEquals("Should have 3 channels (RGB)", 3, inputShape[3]);
 
-            // Verify output tensor exists
-            int[] outputShape = interpreter.getOutputTensor(0).shape();
-            assertEquals("Output should have 5 classes", 5, outputShape[1]);
+            // Verify model input is 320x320
+            assertEquals("Input height should be 320", 320, inputShape[1]);
+            assertEquals("Input width should be 320", 320, inputShape[2]);
+
+            // Verify this is an object detection model with 4 output tensors
+            int outputTensorCount = interpreter.getOutputTensorCount();
+            assertEquals("Object detection model should have 4 output tensors",
+                    4, outputTensorCount);
+
+            // Output[0]: scores [1, 10]
+            int[] scoresShape = interpreter.getOutputTensor(0).shape();
+            assertEquals(2, scoresShape.length);
+            assertEquals(10, scoresShape[1]);
+
+            // Output[1]: boxes [1, 10, 4]
+            int[] boxesShape = interpreter.getOutputTensor(1).shape();
+            assertEquals(3, boxesShape.length);
+            assertEquals(10, boxesShape[1]);
+            assertEquals(4, boxesShape[2]);
 
         } finally {
             if (interpreter != null) {

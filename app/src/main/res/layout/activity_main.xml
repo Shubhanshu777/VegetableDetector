@@ -16,13 +16,23 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
-    <!-- Semi-transparent overlay at the bottom for results -->
+    <!-- Bounding box overlay drawn on top of the camera preview -->
+    <com.example.vegetabledetector.OverlayView
+        android:id="@+id/overlayView"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
+
+    <!-- Semi-transparent result bar at the bottom -->
     <LinearLayout
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:background="#AA000000"
         android:orientation="vertical"
-        android:padding="24dp"
+        android:padding="20dp"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent">
@@ -41,17 +51,8 @@
             android:layout_marginTop="4dp"
             android:text="Scanning..."
             android:textColor="@android:color/white"
-            android:textSize="28sp"
+            android:textSize="20sp"
             android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/confidenceTextView"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:text="Confidence: --"
-            android:textColor="#CCCCCC"
-            android:textSize="16sp" />
 
     </LinearLayout>
 
